@@ -1128,3 +1128,542 @@ func DeleteHotelDocument(ctx context.Context, client *elasticsearch.Client, id s
 ```
 
 同样，`WithRefresh("true")` 是为了方便本地学习时立刻看到删除效果。
+
+## 元婴期：DSL 查询语法
+
+### 查询所有文档
+
+#### match_all
+
+`match_all` 是最简单的查询：不加任何条件，把索引库里的文档都查出来。它很适合用来确认索引里有没有数据，也适合刚开始调试查询结构时当起手式。
+
+```json
+GET /hotel/_search
+{
+  "query": {
+    "match_all": {}
+  }
+}
+```
+
+如果前面已经执行过批量导入酒店文档，这里就能看到 `hits.hits` 里返回文档列表。返回结果大概会长这样：
+
+```json
+{
+  "hits": {
+    "total": {
+      "value": 2,
+      "relation": "eq"
+    },
+    "hits": [
+      {
+        "_index": "hotel",
+        "_id": "1",
+        "_source": {
+          "id": 1,
+          "name": "如家精选酒店"
+        }
+      }
+    ]
+  }
+}
+```
+
+这里重点先看三个位置：
+
+- `hits.total.value`：命中的文档数量。
+- `hits.hits`：真正返回的文档数组。
+- `_source`：写入文档时保存的原始业务数据。
+
+默认情况下，Elasticsearch 不会一次返回全部数据，而是只返回前 10 条。后面讲分页时再专门处理 `from` 和 `size`。
+
+### 全文检索查询
+
+#### match
+
+`match` 是最常用的全文检索查询。它会先用字段对应的分词器处理查询文本，再拿分词结果去匹配倒排索引。
+
+前面 `hotel` 索引库里有一个 `all` 字段，它通过 `copy_to` 收集了 `name`、`brand`、`business` 这些适合搜索的字段，所以用它做统一搜索很顺手：
+
+```json
+GET /hotel/_search
+{
+  "query": {
+    "match": {
+      "all": "如家 人民广场"
+    }
+  }
+}
+```
+
+这句查询的意思是：在 `all` 字段里搜索“如家 人民广场”。因为 `all` 是 `text` 类型，并且使用了 `ik_max_word` 分词器，所以 Elasticsearch 会先对查询内容做中文分词，再去找相关文档。
+
+如果只想查酒店名称，也可以直接查 `name` 字段：
+
+```json
+GET /hotel/_search
+{
+  "query": {
+    "match": {
+      "name": "如家"
+    }
+  }
+}
+```
+
+`match` 适合查 `text` 类型字段。对于 `keyword` 类型字段，它不会像中文全文字段那样分词，更多是按完整值匹配，所以品牌、城市这类字段后面会放到精确查询里再看。
+
+#### multi_match
+
+`multi_match` 可以把同一个关键词同时拿去匹配多个字段。它适合没有使用 `copy_to`，或者临时想让多个字段一起参与搜索的场景。
+
+```json
+GET /hotel/_search
+{
+  "query": {
+    "multi_match": {
+      "query": "如家",
+      "fields": ["name", "brand", "business"]
+    }
+  }
+}
+```
+
+这句查询会把“如家”同时拿去匹配 `name`、`brand`、`business` 三个字段。只要其中一个字段命中，文档就有机会被查出来。
+
+不过在现在这个 `hotel` mapping 里，`name` 是 `text`，`brand` 和 `business` 是 `keyword`。所以 `name` 会走分词匹配，`brand` 和 `business` 更偏向完整值匹配。如果要做更舒服的中文全文检索，前面设计的 `all` 字段会更省心；如果想临时组合几个字段，`multi_match` 就更灵活。
+
+### 精确查询
+
+全文检索更像“按意思找”，精确查询更像“按值点名”。城市、品牌、价格区间、文档 ID 这类条件，一般就不用分词了，直接用精确查询。
+
+#### term
+
+`term` 用来做精确值匹配，最适合查 `keyword`、数字、布尔值这类不需要分词的字段。
+
+比如查询城市是“上海”的酒店：
+
+```json
+GET /hotel/_search
+{
+  "query": {
+    "term": {
+      "city": "上海"
+    }
+  }
+}
+```
+
+这里的 `city` 在 mapping 里是 `keyword`，所以 `term` 会按完整值匹配。只要文档里的 `city` 正好是“上海”，就能命中。
+
+`term` 不适合直接查中文 `text` 字段。比如 `name` 是 `text` 类型，写入时已经被分词，直接 `term` 查询 `"如家精选酒店"` 往往会查不到。要查 `text` 字段，优先用前面的 `match`。
+
+#### range
+
+`range` 用来做范围查询，常见于价格、评分、时间这些字段。
+
+比如查询价格在 300 到 400 之间的酒店：
+
+```json
+GET /hotel/_search
+{
+  "query": {
+    "range": {
+      "price": {
+        "gte": 300,
+        "lte": 400
+      }
+    }
+  }
+}
+```
+
+范围条件里常见的几个关键字：
+
+- `gt`：大于。
+- `gte`：大于等于。
+- `lt`：小于。
+- `lte`：小于等于。
+
+上面这段就是 `price >= 300 && price <= 400`。如果要查评分大于等于 45，也可以换成：
+
+```json
+GET /hotel/_search
+{
+  "query": {
+    "range": {
+      "score": {
+        "gte": 45
+      }
+    }
+  }
+}
+```
+
+#### ids
+
+`ids` 用来按 Elasticsearch 文档 `_id` 查询多条文档：
+
+```json
+GET /hotel/_search
+{
+  "query": {
+    "ids": {
+      "values": ["1", "2"]
+    }
+  }
+}
+```
+
+这里查的是响应结果里的 `_id`，不是 `_source` 里的业务字段 `id`。前面写入文档时，把文档 ID 设置成了酒店 ID，所以这两个值刚好一样；但它们本质上不是同一个东西。
+
+如果要查 `_source.id` 这个业务字段，可以用 `term`：
+
+```json
+GET /hotel/_search
+{
+  "query": {
+    "term": {
+      "id": "1"
+    }
+  }
+}
+```
+
+### 地理坐标查询
+
+#### geo_distance
+
+#### geo_bounding_box
+
+### 复合查询
+
+#### bool
+
+#### must
+
+#### should
+
+#### must_not
+
+#### filter
+
+### 排序与分页
+
+#### sort
+
+#### from 和 size
+
+### 高亮查询
+
+#### highlight
+
+### 聚合查询
+
+#### bucket 聚合
+
+#### metric 聚合
+
+#### pipeline 聚合
+
+### DSL 查询小结
+
+## 化神期：使用 Go 客户端执行 DSL 查询
+
+### 查询准备
+
+#### Search API 基础结构
+
+Kibana 里写的是：
+
+```json
+GET /hotel/_search
+{
+  "query": {
+    "match_all": {}
+  }
+}
+```
+
+搬到 Go 里，对应的核心就是 `client.Search`：
+
+```go
+res, err := client.Search(
+	client.Search.WithContext(ctx),
+	client.Search.WithIndex("hotel"),
+	client.Search.WithBody(bytes.NewReader(bodyBytes)),
+)
+```
+
+`WithIndex("hotel")` 对应请求路径里的 `/hotel/_search`，`WithBody` 对应 DSL 请求体，`WithContext` 用来接收超时、取消这类上下文控制。本地学习时先把这三个用熟就够了，后面如果要查多索引、分页、排序、高亮，也是在这个基础上继续加选项或调整请求体。
+
+#### 查询请求体构造方式
+
+Go 里不一定要把 DSL 写成一整段 JSON 字符串。字符串当然能跑，但是查询条件一多，很快就会变成“括号修仙”：少一个逗号、多一个引号，都要盯半天。
+
+更舒服的方式是先用 `map[string]any` 把 DSL 的层级表达出来，再用 `json.Marshal` 转成 JSON：
+
+```go
+body := map[string]any{
+	"query": map[string]any{
+		"match": map[string]any{
+			"all": keyword,
+		},
+	},
+}
+
+bodyBytes, err := json.Marshal(body)
+if err != nil {
+	return "", err
+}
+```
+
+`map[string]any` 对应 JSON 对象，`[]string` 对应 JSON 数组，字符串、数字、布尔值会由 `json.Marshal` 负责转义和序列化。这样就不用自己手写引号，也不用记 `%q` 这种格式化占位符了。
+
+#### 查询结果解析
+
+当前示例为了方便观察，先把 Elasticsearch 返回的原始 JSON 字符串打印出来：
+
+```go
+respBody, err := readResponseBody(res.Body)
+if err != nil {
+	return "", fmt.Errorf("读取 %s响应失败: %w", action, err)
+}
+```
+
+这样最适合学习阶段，因为可以直接对照 Kibana 里的响应结构。等到业务代码真的要使用查询结果时，再把 `hits.hits[*]._source` 解析成结构体会更舒服：
+
+```go
+// SearchResult 表示 Elasticsearch 查询响应里最常用的 hits 结构。
+type SearchResult[T any] struct {
+	Hits struct {
+		Total struct {
+			Value    int    `json:"value"`
+			Relation string `json:"relation"`
+		} `json:"total"`
+		Hits []struct {
+			ID     string   `json:"_id"`
+			Score  *float64 `json:"_score"`
+			Source T       `json:"_source"`
+		} `json:"hits"`
+	} `json:"hits"`
+}
+```
+
+这里的泛型 `T` 可以传 `HotelDoc`，这样 `_source` 就会直接落到酒店结构体里。`_score` 用 `*float64` 是因为后面做排序时，Elasticsearch 返回的 `_score` 可能是 `null`，用指针更稳一点。
+
+### 查询所有文档
+
+#### Go 执行 match_all
+
+先封装一个通用的 `searchHotel` 函数。后面的 `match_all`、`match`、`multi_match` 都只是 DSL 请求体不同，真正发送请求、读取响应、处理错误的流程是一样的：
+
+```go
+// searchHotel 执行 hotel 索引库通用查询。
+func searchHotel(ctx context.Context, client *elasticsearch.Client, body map[string]any, action string) (string, error) {
+	// 先把 map 序列化为 JSON，请求体必须是 Elasticsearch 能识别的 DSL JSON。
+	bodyBytes, err := json.Marshal(body)
+	if err != nil {
+		return "", fmt.Errorf("序列化 %s请求体失败: %w", action, err)
+	}
+
+	// 发送 Search 请求，WithIndex 指定查询 hotel 索引库，WithBody 传入 DSL 请求体。
+	res, err := client.Search(
+		client.Search.WithContext(ctx),
+		client.Search.WithIndex("hotel"),
+		client.Search.WithBody(bytes.NewReader(bodyBytes)),
+	)
+	if err != nil {
+		return "", fmt.Errorf("请求 Elasticsearch %s失败: %w", action, err)
+	}
+	defer res.Body.Close()
+
+	// 查询接口需要读取响应体，成功时返回命中文档，失败时返回错误详情。
+	respBody, err := readResponseBody(res.Body)
+	if err != nil {
+		return "", fmt.Errorf("读取 %s响应失败: %w", action, err)
+	}
+
+	if res.IsError() {
+		return "", fmt.Errorf("%s失败，状态码: %s，响应: %s", action, res.Status(), respBody)
+	}
+
+	return respBody, nil
+}
+```
+
+`match_all` 的 Go 代码就很薄了，只负责准备 DSL：
+
+```go
+// SearchHotelMatchAll 查询 hotel 索引库中的所有文档。
+func SearchHotelMatchAll(ctx context.Context, client *elasticsearch.Client) (string, error) {
+	// 使用 map 描述 DSL 结构，避免手写 JSON 字符串时出现转义或拼接错误。
+	body := map[string]any{
+		"query": map[string]any{
+			"match_all": map[string]any{},
+		},
+	}
+
+	return searchHotel(ctx, client, body, "查询 hotel 全部文档")
+}
+```
+
+这里用的是 `client.Search`。`WithIndex("hotel")` 对应 `GET /hotel/_search` 里的 `hotel`，`WithBody` 对应请求体里的 DSL JSON。
+
+### 全文检索查询
+
+#### Go 执行 match
+
+`match` 查询仍然是构造 DSL 请求体，然后交给 `searchHotel` 执行：
+
+```go
+// SearchHotelByAll 使用 match 查询 hotel 的 all 字段。
+func SearchHotelByAll(ctx context.Context, client *elasticsearch.Client, keyword string) (string, error) {
+	// 组装 match 查询，请求 Elasticsearch 对 keyword 分词后匹配 all 字段。
+	body := map[string]any{
+		"query": map[string]any{
+			"match": map[string]any{
+				"all": keyword,
+			},
+		},
+	}
+
+	return searchHotel(ctx, client, body, "按 all 字段全文检索 hotel 文档")
+}
+```
+
+这段 map 序列化之后，对应的 DSL 就是：
+
+```json
+{
+  "query": {
+    "match": {
+      "all": "如家 人民广场"
+    }
+  }
+}
+```
+
+#### Go 执行 multi_match
+
+`multi_match` 只是请求体换成多字段查询：
+
+```go
+// SearchHotelMultiMatch 使用 multi_match 在多个字段中查询 hotel 文档。
+func SearchHotelMultiMatch(ctx context.Context, client *elasticsearch.Client, keyword string) (string, error) {
+	// 组装 multi_match 查询，让同一个关键词同时匹配酒店名、品牌和商圈。
+	body := map[string]any{
+		"query": map[string]any{
+			"multi_match": map[string]any{
+				"query":  keyword,
+				"fields": []string{"name", "brand", "business"},
+			},
+		},
+	}
+
+	return searchHotel(ctx, client, body, "多字段全文检索 hotel 文档")
+}
+```
+
+### 精确查询
+
+#### Go 执行 term
+
+`term` 的 Go 写法和前面的 `match` 很像，只是 DSL 里的查询类型换成 `term`。这里用 `city` 字段演示，因为它在 mapping 里是 `keyword`，正适合精确匹配：
+
+```go
+// SearchHotelByCityTerm 使用 term 精确查询 hotel 的 city 字段。
+func SearchHotelByCityTerm(ctx context.Context, client *elasticsearch.Client, city string) (string, error) {
+	// 组装 term 查询，请求 Elasticsearch 精确匹配 keyword 类型的 city 字段。
+	body := map[string]any{
+		"query": map[string]any{
+			"term": map[string]any{
+				"city": city,
+			},
+		},
+	}
+
+	return searchHotel(ctx, client, body, "按 city 字段精确查询 hotel 文档")
+}
+```
+
+#### Go 执行 range
+
+`range` 查询适合数值区间。比如查价格在 300 到 400 之间的酒店：
+
+```go
+// SearchHotelByPriceRange 使用 range 查询 hotel 的 price 字段。
+func SearchHotelByPriceRange(ctx context.Context, client *elasticsearch.Client, minPrice int, maxPrice int) (string, error) {
+	// 组装 range 查询，请求 Elasticsearch 匹配价格落在指定区间内的酒店文档。
+	body := map[string]any{
+		"query": map[string]any{
+			"range": map[string]any{
+				"price": map[string]any{
+					"gte": minPrice,
+					"lte": maxPrice,
+				},
+			},
+		},
+	}
+
+	return searchHotel(ctx, client, body, "按 price 字段范围查询 hotel 文档")
+}
+```
+
+#### Go 执行 ids
+
+`ids` 查询按 Elasticsearch 文档 `_id` 查，不需要指定普通字段名：
+
+```go
+// SearchHotelByIDs 使用 ids 查询指定 ID 的 hotel 文档。
+func SearchHotelByIDs(ctx context.Context, client *elasticsearch.Client, ids []string) (string, error) {
+	// 组装 ids 查询，请求 Elasticsearch 按文档 _id 精确匹配多条酒店文档。
+	body := map[string]any{
+		"query": map[string]any{
+			"ids": map[string]any{
+				"values": ids,
+			},
+		},
+	}
+
+	return searchHotel(ctx, client, body, "按文档 ID 查询 hotel 文档")
+}
+```
+
+### 地理坐标查询
+
+#### Go 执行 geo_distance
+
+#### Go 执行 geo_bounding_box
+
+### 复合查询
+
+#### Go 执行 bool
+
+#### Go 执行 must
+
+#### Go 执行 should
+
+#### Go 执行 must_not
+
+#### Go 执行 filter
+
+### 排序与分页
+
+#### Go 执行 sort
+
+#### Go 执行 from 和 size
+
+### 高亮查询
+
+#### Go 执行 highlight
+
+### 聚合查询
+
+#### Go 执行 bucket 聚合
+
+#### Go 执行 metric 聚合
+
+#### Go 执行 pipeline 聚合
+
+### Go DSL 查询小结
