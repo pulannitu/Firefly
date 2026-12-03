@@ -191,6 +191,8 @@
 
   th {
     @apply bg-(--btn-regular-bg) font-semibold text-(--btn-content) border-b border-(--line-color);
+    /* 表头行数不同时，让各列标题保持垂直居中。 */
+    vertical-align: middle;
   }
 
   td {
